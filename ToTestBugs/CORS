@@ -1,0 +1,86 @@
+## Affected asset
+- `https://api-kompyte.semrush.com` (Express backend via GFE; `X-Powered-By: Express`)
+- Especially: `GET /api/healthz`, `GET/POST /api/v1/*` (e.g. `/api/v1/users`), `OPTIONS` preflight
+- Comparison host with a **correct** suffix-style check: `https://publicapi.semrush.com` (and bl/da/linkresearchtool/seoquake subs)
+
+## Description
+The Kompyte API reflects the request `Origin` into `Access-Control-Allow-Origin` whenever the origin string **contains** the substring `semrush.com`, and always pairs that with `Access-Control-Allow-Credentials: true`. Preflight also allows methods `GET,POST,OPTIONS` and headers `Bearer,Content-Type,Authorization,LastCache`.
+
+A proper check would require the origin’s **host** to be exactly `semrush.com` or end with `.semrush.com` (and usually restrict scheme/port). A substring check accepts attacker domains such as `semrush.com.attacker.com`, `evil-semrush.com`, `notsemrush.com`, and `www.semrush.com.evil.com`.
+
+Authentication on this host is a **custom `Bearer: <token>` request header** (literal header name `Bearer`, not `Authorization: Bearer …`). Browsers do not attach that header automatically on cross-origin requests, and cookie-based sessions were not accepted in testing — so unauthenticated impact today is primarily the broken allowlist plus a token-format oracle (`INVALID TOKEN` vs `LOGIN REQUIRED`). The defect becomes high-impact if cookie auth is ever honored on this host.
+
+## Root cause chain
+1. CORS middleware likely does something like `origin.includes("semrush.com")` (or a regex without anchors) instead of parsing the URL host and matching suffix boundaries.
+2. `Access-Control-Allow-Credentials: true` is set unconditionally for reflected origins.
+3. Preflight advertises `Bearer` as an allowed request header, so a browser JS client on a malicious origin can send `Bearer: …` if it knows a token — and can read responses when the server reflects ACAO for that origin.
+4. Because auth is header-based and not cookie-based, cross-origin **victim-browser** credential riding does not apply as tested; the allowlist bug remains real and dangerous under any future/hidden cookie session.
+
+## Proof
+
+### A. Substring allowlist (GET `/api/healthz`)
+```bash
+curl -sD- -o/dev/null -H 'Origin: https://semrush.com.attacker.com' \
+  https://api-kompyte.semrush.com/api/healthz
+```
+
+| `Origin` | `Access-Control-Allow-Origin` | `Access-Control-Allow-Credentials` |
+|---|---|---|
+| `https://semrush.com.attacker.com` | reflected | `true` |
+| `https://evil-semrush.com` | reflected | `true` |
+| `https://mysemrush.com` | reflected | `true` |
+| `https://notsemrush.com` | reflected | `true` |
+| `https://a-semrush.com` | reflected | `true` |
+| `https://semrush.community` | reflected | `true` |
+| `https://semrush.com.co` | reflected | `true` |
+| `https://semrush.com:8443` | reflected | `true` |
+| `https://www.semrush.com` | reflected | `true` |
+| `https://semrush.com` | reflected | `true` |
+| `http://www.semrush.com` | reflected (plaintext scheme) | `true` |
+| `https://evil.com?semrush.com` | reflected (malformed) | `true` |
+| `https://www.semrush.com.evil.com` | reflected | `true` |
+| `https://evil.example` | **none** | none |
+| `https://semrushXcom.evil.com` | **none** | none |
+
+Re-verified 2026-11-22 (orchestrator). Pattern is consistent with substring/`includes("semrush.com")`, not host-suffix parsing (`semrushXcom` fails because it lacks the exact substring `semrush.com`; `notsemrush.com` succeeds because it contains it).
+
+### B. Preflight
+```bash
+curl -sD- -o/dev/null -X OPTIONS \
+  -H 'Origin: https://semrush.com.attacker.com' \
+  -H 'Access-Control-Request-Method: GET' \
+  -H 'Access-Control-Request-Headers: authorization,content-type' \
+  https://api-kompyte.semrush.com/api/v1/users
+```
+```
+Access-Control-Allow-Origin: https://semrush.com.attacker.com
+Access-Control-Allow-Credentials: true
+Access-Control-Allow-Methods: GET,POST,OPTIONS
+Access-Control-Allow-Headers: Bearer,Content-Type,Authorization,LastCache
+```
+Same preflight with `Origin: https://evil.example` → no ACAO/ACAC/methods/headers.
+
+### C. Auth model (limits exploitability today)
+```bash
+# no auth
+curl -sD- -H 'Origin: https://semrush.com.attacker.com' \
+  https://api-kompyte.semrush.com/api/v1/users
+# 403 {"error":"LOGIN REQUIRED"} + ACAO reflection
+
+# custom header name literally "Bearer" (allowed by preflight Allow-Headers)
+curl -sD- -H 'Origin: https://semrush.com.attacker.com' -H 'Bearer: junk' \
+  https://api-kompyte.semrush.com/api/v1/users
+# 403 {"error":"INVALID TOKEN"} + ACAO reflection
+
+# Authorization: Bearer junk  → LOGIN REQUIRED (not the expected header shape)
+# Cookie session=… / connect.sid=… / jwt=… → LOGIN REQUIRED (cookies ignored)
+```
+Error difference (`LOGIN REQUIRED` vs `INVALID TOKEN`) is a **token-format oracle** readable cross-origin from an allowlisted attacker origin, but does not yield a valid token.
+
+### D. Comparison: publicapi uses a stronger check
+Earlier matrix (`raw/evidence/api_deep/10_publicapi_inject_cors.json`, `11_cors_matrix.json`): publicapi reflects `https://evil.semrush.com` and `http://www.semrush.com` but **not** `evil-semrush.com` / `semrush.com.evil.com` / port tricks — i.e. suffix-oriented validation. Kompyte is strictly weaker.
+
+### E. Path surface (context)
+- `GET /api/healthz` → `200` empty body (only keyless route found in 138-path fuzz).
+- Other `/api/*` → `403 LOGIN REQUIRED` / `INVALID TOKEN` (see `04_kompyte_wordfuzz.json`, `13_kompyte_auth_enum.json`).
+- No GraphQL/WS; Host-header backend switch did not expose an alternate app (`18_kompyte_host.json`).
